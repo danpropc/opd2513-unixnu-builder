@@ -1,0 +1,170 @@
+/dts-v1/;
+/include/ "sm8850.dtsi"
+
+/*
+ * OnePlus Pad 3 Pro (OPD2513 / OP6547L1, SM8850P, 16 GB RAM)
+ *
+ * Verified hardware values from live Phase 0 capture (evidence/phase0/live.dts & iomem.txt):
+ *   - Model: Qualcomm Technologies, Inc. Canoe MTP,iceland-O (OPD2513 / OP6547L1)
+ *   - RAM: 16 GB (MemTotal 15,792,500 kB; high clean RAM 0x08_c0000000..0x0b_ffdbefff)
+ *   - Panel: dual-DSI XN251_P_D_A0024_vid (3392x2400 @ 120 Hz, KTZ8869 backlight)
+ *   - Splash FB: cont_splash_region @ 0xfc800000, size 0x2b00000 (43 MiB)
+ *   - Touch: novatek,nf_nt36536 on 1a80000.spi (qupv3_4_geni_se@1ac0000)
+ */
+
+/ {
+	model = "OnePlus Pad 3 Pro (OPD2513 / OP6547L1)";
+	compatible = "oneplus,opd2513", "oneplus,iceland", "qcom,canoep-mtp", "qcom,canoep", "qcom,canoe";
+
+	chosen {
+		stdout-path = "/soc@0/serial@a9c000:115200n8";
+	};
+
+	wlan {
+		compatible = "qcom,wcn786x", "qcom,wcn7850";
+		unixnu,adt-name = "wlan";
+		status = "okay";
+	};
+
+	bluetooth {
+		device_type = "bluetooth";
+		compatible = "qcom,wcn786x-bt", "qcom,wcn7850-bt";
+		unixnu,adt-name = "bluetooth";
+		transport-encoding = <1>;
+		transport-speed = <115200>;
+		status = "okay";
+	};
+
+	/*
+	 * Primary contiguous clean DRAM window for UniXNU ADT handoff (12 GiB).
+	 * Verified zero-hole System RAM 0x08_c0000000..0x0b_e4877fff in evidence/phase0/iomem.txt;
+	 * low DDR banks (0x81960000..0xff7fffff) are adopted via DarwinBoot outside-memory ranges.
+	 */
+	memory@8c0000000 {
+		device_type = "memory";
+		reg = <0x08 0xc0000000 0x03 0x00000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		gunyah_hyp_region@80000000 {
+			reg = <0x00 0x80000000 0x00 0x00e00000>;
+			no-map;
+		};
+
+		reserved_region@80e00000 {
+			reg = <0x00 0x80e00000 0x00 0x00400000>;
+			no-map;
+		};
+
+		cpucp_pdp_region@81200000 {
+			reg = <0x00 0x81200000 0x00 0x00200000>;
+			no-map;
+		};
+
+		xbl_dtlog_region@81a00000 {
+			reg = <0x00 0x81a00000 0x00 0x00060000>;
+			no-map;
+		};
+
+		aop_image_region@81c00000 {
+			reg = <0x00 0x81c00000 0x00 0x00060000>;
+			no-map;
+		};
+
+		aop_cmd_db_region@81c60000 {
+			reg = <0x00 0x81c60000 0x00 0x00020000>;
+			no-map;
+		};
+
+		aop_tme_uefi_merged_region@81c80000 {
+			reg = <0x00 0x81c80000 0x00 0x00074000>;
+			no-map;
+		};
+
+		smem_region@81d00000 {
+			reg = <0x00 0x81d00000 0x00 0x00200000>;
+			no-map;
+		};
+
+		pdp_ns_shared_region@81f00000 {
+			reg = <0x00 0x81f00000 0x00 0x00100000>;
+			no-map;
+		};
+
+		pvm_fw_region@824a0000 {
+			reg = <0x00 0x824a0000 0x00 0x00100000>;
+			no-map;
+		};
+
+		mpss_region@8aa00000 {
+			reg = <0x00 0x8aa00000 0x00 0x0eb00000>;
+			no-map;
+		};
+
+		adspslpi_region@a1400000 {
+			reg = <0x00 0xa1400000 0x00 0x05000000>;
+			no-map;
+		};
+
+		hypervisor_extended_heap_region@c3dd0000 {
+			reg = <0x00 0xc3dd0000 0x00 0x00a30000>;
+			no-map;
+		};
+
+		xbl_ramdump_region@d7800000 {
+			reg = <0x00 0xd7800000 0x00 0x001c0000>;
+			no-map;
+		};
+
+		global_sync_region@d7a00000 {
+			reg = <0x00 0xd7a00000 0x00 0x00200000>;
+			no-map;
+		};
+
+		tz_merged_region@d8000000 {
+			reg = <0x00 0xd8000000 0x00 0x00800000>;
+			no-map;
+		};
+
+		trust_ui_vm_region@f3800000 {
+			reg = <0x00 0xf3800000 0x00 0x04000000>;
+			no-map;
+		};
+
+		oem_vm_region@f7c00000 {
+			reg = <0x00 0xf7c00000 0x00 0x04c00000>;
+			no-map;
+		};
+
+		cont_splash_region@fc800000 {
+			reg = <0x00 0xfc800000 0x00 0x02b00000>;
+			no-map;
+		};
+
+		llcc_lpi_region@ff800000 {
+			reg = <0x00 0xff800000 0x00 0x00800000>;
+			no-map;
+		};
+
+		lcp_dare_region@880000000 {
+			reg = <0x08 0x80000000 0x00 0x06000000>;
+			no-map;
+		};
+	};
+};
+
+&apps_smmu {
+	status = "okay";
+};
+
+&ufsphy_mem {
+	status = "okay";
+};
+
+&ufshc {
+	status = "okay";
+};

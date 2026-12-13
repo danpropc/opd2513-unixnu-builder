@@ -1,0 +1,3 @@
+# SoC patch paths for SM8850/SM8850P on xnu-12377, one per line in application order.
+platform-power.patch
+native-smp-secondary.patch

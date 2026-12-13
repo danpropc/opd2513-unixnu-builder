@@ -1,0 +1,617 @@
+name: Build OPD2513 macOS 27.3 Artifacts (macos-26)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Build mode
+        type: choice
+        options:
+          - bootimg
+          - userdata-release
+          - userdata-gdrive
+          - prep-macos-artifacts
+          - kernel
+          - all
+        default: bootimg
+      xcode:
+        description: Preferred Xcode version on macos-26 runner
+        required: true
+        default: "26.6"
+      data_gib:
+        description: Sparse APFS Data seed size in GiB (must fit inside 200 GiB unixnu partition)
+        required: true
+        default: "128"
+      macos_user:
+        description: macOS admin username for data.dbr
+        required: true
+        default: "unixnu"
+      macos_password:
+        description: macOS admin password for data.dbr (masked in logs; defaults to opd2513 if blank)
+        required: false
+        default: ""
+      firmware_url:
+        description: Private URL to tar.gz/zip containing gpu-fw/gen80200_* and touch-fw/FW_NT36536_HUAXING.img (only needed for kernel/all; masked in logs)
+        required: false
+        default: ""
+      kernel_run_id:
+        description: Previous Actions run ID containing opd2513-macos27-kernel-* artifact (for mode=bootimg)
+        required: false
+        default: "49019959252"
+      data_run_id:
+        description: Previous Actions run ID containing data.dbr + boot-shims.bin artifact (for mode=bootimg)
+        required: false
+        default: "49003597361"
+      bootimg_run_id:
+        description: Optional Actions run ID containing boot.img artifact to also copy to Google Drive (for mode=userdata-gdrive)
+        required: false
+        default: "49026876608"
+      nm_bundle_url:
+        description: URL to NMAdrenoMetal.bundle.tar.gz (open-source Adreno 840 NativeMetal for macOS 27.3; masked in logs)
+        required: false
+        default: ""
+      unique_chip_id:
+        description: 64-bit hex platform seed for ADT (overridden by secrets.UNIXNU_UNIQUE_CHIP_ID if set)
+        required: false
+        default: "0x000251304F504433"
+      gdrive_folder:
+        description: Destination folder in Google Drive remote 'gdrive:' (requires secrets.RCLONE_GDRIVE_CONF)
+        required: false
+        default: "OPD2513-macOS-27.3"
+      extra_kernel_args:
+        description: Optional space-separated extra kernel boot-args (e.g. data-reset=1 for one-time Data overlay init)
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: opd2513-macos26-${{ github.ref }}-${{ inputs.mode }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DATA_VOLUME_UUID: 0D5A03BA-A045-4978-B6C0-F38FEBD8EC96
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - name: Check out opd2513-macos-unixnu
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Select Xcode & validate inputs
+        env:
+          HAS_RCLONE_CONF: ${{ secrets.RCLONE_GDRIVE_CONF != '' }}
+          SECRET_FW_URL: ${{ secrets.OPD2513_FIRMWARE_URL }}
+        run: |
+          fw_url=$(jq -r '.inputs.firmware_url // ""' "$GITHUB_EVENT_PATH")
+          if [ -z "$fw_url" ] && [ -n "$SECRET_FW_URL" ]; then fw_url="$SECRET_FW_URL"; fi
+          nm_url=$(jq -r '.inputs.nm_bundle_url // ""' "$GITHUB_EVENT_PATH")
+          pw=$(jq -r '.inputs.macos_password // ""' "$GITHUB_EVENT_PATH")
+          if [ -n "$fw_url" ]; then echo "::add-mask::$fw_url"; fi
+          if [ -n "$nm_url" ]; then echo "::add-mask::$nm_url"; fi
+          if [ -n "$pw" ]; then echo "::add-mask::$pw"; fi
+
+          if [ -d "/Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer" ]; then
+            DEV_DIR="/Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer"
+          else
+            DEV_DIR=$(ls -d /Applications/Xcode_26*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -z "$DEV_DIR" ]; then
+              DEV_DIR="$(xcode-select -p)"
+            fi
+          fi
+          echo "Using DEVELOPER_DIR=$DEV_DIR"
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+
+          if [[ ("${{ inputs.mode }}" == "kernel" || "${{ inputs.mode }}" == "all") && -z "$fw_url" ]]; then
+            echo "::error::mode=${{ inputs.mode }} requires firmware_url (tar.gz/zip with gpu-fw/ and touch-fw/)"
+            exit 1
+          fi
+          if [[ "${{ inputs.mode }}" == "userdata-gdrive" && "$HAS_RCLONE_CONF" != "true" ]]; then
+            echo "::error::mode=userdata-gdrive requires repository secret RCLONE_GDRIVE_CONF (rclone config for remote 'gdrive')"
+            exit 1
+          fi
+
+      - name: Install Homebrew build tools
+        run: |
+          PKGS=(llvm lld mtools dtc unifdef blacktop/tap/ipsw)
+          if [[ "${{ inputs.mode }}" == "userdata-gdrive" || "${{ secrets.RCLONE_GDRIVE_CONF != '' }}" == "true" ]]; then
+            PKGS+=(rclone)
+          fi
+          if [[ "${{ inputs.mode }}" == "userdata-release" ]]; then
+            PKGS+=(zstd)
+          fi
+          brew install "${PKGS[@]}"
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          # Keep Xcode clang primary on PATH, expose only llvm-objcopy & llvm-nm for iceland archive scripts
+          mkdir -p "$RUNNER_TEMP/llvm-tools"
+          ln -sf "$(brew --prefix llvm)/bin/llvm-objcopy" "$RUNNER_TEMP/llvm-tools/llvm-objcopy"
+          ln -sf "$(brew --prefix llvm)/bin/llvm-nm" "$RUNNER_TEMP/llvm-tools/llvm-nm"
+          echo "$RUNNER_TEMP/llvm-tools" >> "$GITHUB_PATH"
+
+      - name: Report toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+          command -v llvm-objcopy llvm-nm ld.lld mformat mcopy dtc unifdef ipsw aea
+          df -h "$RUNNER_TEMP"
+
+      - name: Restore pinned UniXNU workspace & apply OPD2513 overlays
+        env:
+          SKIP_UEFI_SUBMODULES: "1"
+        run: |
+          bash scripts/restore-workspace.sh "$RUNNER_TEMP/ws"
+          cd "$RUNNER_TEMP/ws/checkouts/UniXNU"
+          ./unixnu defconfig iceland_macos_defconfig -D ../UniXNU-iceland
+          GITHUB_TOKEN="${{ github.token }}" ./unixnu fetch
+          GITHUB_TOKEN="${{ github.token }}" ./unixnu tree
+
+      - name: Stage private device firmware (local runner only, never committed)
+        if: inputs.mode == 'kernel' || inputs.mode == 'all'
+        env:
+          SECRET_FW_URL: ${{ secrets.OPD2513_FIRMWARE_URL }}
+        run: |
+          fw_url=$(jq -r '.inputs.firmware_url // ""' "$GITHUB_EVENT_PATH")
+          if [ -z "$fw_url" ] && [ -n "$SECRET_FW_URL" ]; then fw_url="$SECRET_FW_URL"; fi
+          echo "::add-mask::$fw_url"
+          if [[ "$fw_url" =~ drive\.google\.com/file/d/([^/?#]+) ]]; then
+            gd_id="${BASH_REMATCH[1]}"
+            fw_url="https://drive.google.com/uc?export=download&id=${gd_id}"
+            echo "::add-mask::$fw_url"
+          fi
+          mkdir -p "$RUNNER_TEMP/fw-dl" "$RUNNER_TEMP/ws/inputs"
+          curl -fsSL --retry 3 "$fw_url" -o "$RUNNER_TEMP/fw-dl/bundle"
+          FTYPE="$(file -b "$RUNNER_TEMP/fw-dl/bundle")"
+          echo "Downloaded bundle type: $FTYPE ($(wc -c < "$RUNNER_TEMP/fw-dl/bundle") bytes)"
+          if echo "$FTYPE" | grep -qiE 'html|text'; then
+            echo "::error::Downloaded firmware URL returned HTML/text instead of tar.gz/zip (check sharing permissions)"
+            exit 1
+          fi
+          if echo "$FTYPE" | grep -qi 'zip archive'; then
+            unzip -q "$RUNNER_TEMP/fw-dl/bundle" -d "$RUNNER_TEMP/ws/inputs"
+          else
+            tar -xf "$RUNNER_TEMP/fw-dl/bundle" -C "$RUNNER_TEMP/ws/inputs"
+          fi
+          rm -f "$RUNNER_TEMP/fw-dl/bundle"
+          if [ -d "$RUNNER_TEMP/ws/inputs/inputs/gpu-fw" ]; then
+            mv "$RUNNER_TEMP/ws/inputs/inputs/"* "$RUNNER_TEMP/ws/inputs/"
+          fi
+          ls -lh "$RUNNER_TEMP/ws/inputs/gpu-fw" "$RUNNER_TEMP/ws/inputs/touch-fw"
+
+      - name: Build Ath12kWifi (WCN7860) kernel objects for macOS 27
+        if: inputs.mode == 'prep-macos-artifacts' || inputs.mode == 'kernel' || inputs.mode == 'all'
+        env:
+          UNIXNU_XNU_ARCH: arm64e
+          UNIXNU_IOS_VERSION: "27.0"
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifacts"
+          ATH_DIR="$RUNNER_TEMP/ws/checkouts/UniXNU-sheng/drivers/Ath12kWifi"
+          FBSD_COMMIT=$(jq -r '.freebsd.commit' "$ATH_DIR/tools/source-lock.json")
+          FBSD_URL=$(jq -r '.freebsd.url' "$ATH_DIR/tools/source-lock.json")
+          if [ ! -d "$ATH_DIR/deps/freebsd/.git" ]; then
+            mkdir -p "$ATH_DIR/deps/freebsd"
+            git -C "$ATH_DIR/deps/freebsd" init -q
+            git -C "$ATH_DIR/deps/freebsd" remote add origin "$FBSD_URL"
+            git -C "$ATH_DIR/deps/freebsd" sparse-checkout init --cone
+            git -C "$ATH_DIR/deps/freebsd" sparse-checkout set sys/compat/linuxkpi sys/net80211 sys/sys
+            git -C "$ATH_DIR/deps/freebsd" fetch -q --depth 1 --filter=blob:none origin "$FBSD_COMMIT"
+            git -C "$ATH_DIR/deps/freebsd" checkout -q --force FETCH_HEAD
+          fi
+          PYTHONPATH="$RUNNER_TEMP/ws/checkouts/UniXNU/scripts" \
+            python3 "$RUNNER_TEMP/ws/checkouts/UniXNU-sheng/scripts/build-ath12k-wifi.py" \
+              "$ATH_DIR" \
+              "$RUNNER_TEMP/ws/ath12k-wifi-macos27"
+          tar -C "$RUNNER_TEMP/ws" -czf "$RUNNER_TEMP/artifacts/ath12k-wifi-macos27.tar.gz" ath12k-wifi-macos27
+          ls -lh "$RUNNER_TEMP/artifacts/ath12k-wifi-macos27.tar.gz"
+
+      - name: Fetch macOS 27.3 (26C5035r) IPSW & generate data.dbr + boot-shims.bin
+        if: inputs.mode == 'prep-macos-artifacts' || inputs.mode == 'all'
+        env:
+          MACOS_USER: ${{ inputs.macos_user }}
+          DATA_GIB: ${{ inputs.data_gib }}
+        run: |
+          cd "$RUNNER_TEMP/ws/checkouts/UniXNU"
+          ./unixnu ipsw fetch
+
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser as cli_parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          ctx = Context(cli_parser().parse_args(['ipsw', 'info']))
+          os_img = Ipsw(ctx).disk_image('OS')
+          Path(os.environ['RUNNER_TEMP'], 'os-image-path.txt').write_text(str(os_img) + '\n')
+          PY
+          OS_IMAGE="$(cat "$RUNNER_TEMP/os-image-path.txt")"
+          echo "Resolved IPSW OS image: $OS_IMAGE"
+
+          pw=$(jq -r '.inputs.macos_password // ""' "$GITHUB_EVENT_PATH")
+          if [ -z "$pw" ]; then pw="opd2513"; fi
+          echo "::add-mask::$pw"
+
+          python3 -c 'import json, os, sys; sys.stdout.write(json.dumps({"name": os.environ["MACOS_USER"], "password": sys.argv[1]}))' "$pw" \
+            | sudo python3 scripts/make-macos-data-seed.py \
+                "$OS_IMAGE" "$RUNNER_TEMP/artifacts/data.dbr" \
+                --gib "$DATA_GIB" \
+                --volume-uuid "$DATA_VOLUME_UUID" \
+                --skip-setup \
+                --user-stdin \
+                --auto-login
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/artifacts/data.dbr"
+
+          rm -f "$OS_IMAGE" "${OS_IMAGE}.aea"
+          df -h "$RUNNER_TEMP"
+
+          python3 - <<'PY'
+          import importlib.util, os, shutil
+          from pathlib import Path
+
+          root = Path.cwd()
+          spec = importlib.util.spec_from_file_location('bbr', root / 'scripts/build-boot-runtime.py')
+          bbr = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bbr)
+          out = Path('/tmp/opd2513-boot-shims-work')
+          shutil.rmtree(out, ignore_errors=True)
+          out.mkdir(parents=True)
+          addon = bbr.build_boot_shims(out)
+          shutil.copy2(addon, Path(os.environ['RUNNER_TEMP']) / 'artifacts/boot-shims.bin')
+          PY
+          ls -lh "$RUNNER_TEMP/artifacts/"
+          shasum -a 256 "$RUNNER_TEMP/artifacts/"* > "$RUNNER_TEMP/artifacts/SHA256SUMS.txt"
+          cat "$RUNNER_TEMP/artifacts/SHA256SUMS.txt"
+
+      - name: Build arm64e XNU Kernel for OPD2513 (macOS 27.3 26C5035r)
+        if: inputs.mode == 'kernel' || inputs.mode == 'all'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/ws/checkouts/UniXNU"
+          export ICELAND_MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          export ICELAND_ATH12K_OBJS_DIR="$RUNNER_TEMP/ws/ath12k-wifi-macos27"
+          export ICELAND_GPU_FW_DIR="$RUNNER_TEMP/ws/inputs/gpu-fw"
+          ./unixnu build kernel
+          mkdir -p "$RUNNER_TEMP/artifacts/kernel"
+          WORK_OUT="out/iceland/macos-27.3-26C5035r/iceland_macos"
+          cp -a "$WORK_OUT/kernel/." "$RUNNER_TEMP/artifacts/kernel/" 2>/dev/null || \
+            find "$WORK_OUT" -maxdepth 3 \( -name 'kernel*' -o -name 'mach_kernel*' -o -name '*.json' \) -exec cp -a {} "$RUNNER_TEMP/artifacts/kernel/" \;
+          ls -lh "$RUNNER_TEMP/artifacts/kernel"
+          shasum -a 256 "$RUNNER_TEMP/artifacts/kernel/"* > "$RUNNER_TEMP/artifacts/kernel/SHA256SUMS.txt" 2>/dev/null || true
+
+      - name: Build complete OPD2513 boot.img (reusing built kernel.macho + data.dbr + UEFI)
+        if: inputs.mode == 'bootimg'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID || inputs.unique_chip_id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl-kernel" "$RUNNER_TEMP/dl-data" "$RUNNER_TEMP/artifacts"
+          gh run download "${{ inputs.kernel_run_id }}" -R "${{ github.repository }}" --dir "$RUNNER_TEMP/dl-kernel"
+          gh run download "${{ inputs.data_run_id }}" -R "${{ github.repository }}" --dir "$RUNNER_TEMP/dl-data"
+
+          KERNEL_MACHO="$(find "$RUNNER_TEMP/dl-kernel" -name 'kernel.macho' | head -n 1)"
+          DATA_DBR="$(find "$RUNNER_TEMP/dl-data" -name 'data.dbr' | head -n 1)"
+          BOOT_SHIMS="$(find "$RUNNER_TEMP/dl-data" -name 'boot-shims.bin' | head -n 1)"
+          echo "Using kernel.macho : $KERNEL_MACHO"
+          echo "Using data.dbr     : $DATA_DBR"
+          echo "Using boot-shims   : $BOOT_SHIMS"
+          test -f "$KERNEL_MACHO" && test -f "$DATA_DBR" && test -f "$BOOT_SHIMS"
+
+          cd "$RUNNER_TEMP/ws/checkouts/UniXNU"
+          ./unixnu ipsw fetch
+
+          # 1. Build macOS 27.3 CoreAudio HAL driver (ShengAudio.driver) for full 8-speaker audio
+          mkdir -p "$RUNNER_TEMP/audio-hal"
+          python3 "$RUNNER_TEMP/ws/checkouts/UniXNU-sheng/scripts/build-sheng-audio-hal.py" \
+            "$RUNNER_TEMP/audio-hal" arm64e-apple-macos27.0
+          ls -la "$RUNNER_TEMP/audio-hal/ShengAudio.driver"
+
+          ADDON_ARGS=(
+            "Library/Audio/Plug-Ins/HAL/ShengAudio.driver" "$RUNNER_TEMP/audio-hal/ShengAudio.driver"
+          )
+
+          # 2. Download & repackage Adreno 840 NativeMetal bundle as NativeAdrenoMetal.bundle
+          nm_url=$(jq -r '.inputs.nm_bundle_url // ""' "$GITHUB_EVENT_PATH")
+          if [ -n "$nm_url" ]; then
+            echo "::add-mask::$nm_url"
+            if [[ "$nm_url" =~ drive\.google\.com/file/d/([^/?#]+) ]]; then
+              nm_id="${BASH_REMATCH[1]}"
+              nm_url="https://drive.google.com/uc?export=download&id=${nm_id}"
+              echo "::add-mask::$nm_url"
+            fi
+            mkdir -p "$RUNNER_TEMP/nm-dl" "$RUNNER_TEMP/nm-stage"
+            curl -fsSL --retry 3 "$nm_url" -o "$RUNNER_TEMP/nm-dl/nm.tar.gz"
+            FTYPE="$(file -b "$RUNNER_TEMP/nm-dl/nm.tar.gz")"
+            echo "Downloaded NativeMetal bundle type: $FTYPE ($(wc -c < "$RUNNER_TEMP/nm-dl/nm.tar.gz") bytes)"
+            if echo "$FTYPE" | grep -qiE 'html|text'; then
+              echo "::error::Downloaded nm_bundle_url returned HTML/text instead of tar.gz"
+              exit 1
+            fi
+            tar -xzf "$RUNNER_TEMP/nm-dl/nm.tar.gz" -C "$RUNNER_TEMP/nm-stage"
+            SRC_BUNDLE="$(find "$RUNNER_TEMP/nm-stage" -maxdepth 2 -name '*.bundle' -type d | head -n 1)"
+            test -d "$SRC_BUNDLE"
+            DST_BUNDLE="$RUNNER_TEMP/nm-stage/NativeAdrenoMetal.bundle"
+            rm -rf "$DST_BUNDLE"
+            cp -a "$SRC_BUNDLE" "$DST_BUNDLE"
+            if [ -f "$DST_BUNDLE/Contents/MacOS/NMAdrenoMetal" ]; then
+              mv "$DST_BUNDLE/Contents/MacOS/NMAdrenoMetal" "$DST_BUNDLE/Contents/MacOS/NativeAdrenoMetal"
+            fi
+            rm -rf "$DST_BUNDLE/Contents/_CodeSignature"
+            python3 - "$DST_BUNDLE/Contents/Info.plist" <<'PY'
+          import plistlib, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          d = plistlib.loads(p.read_bytes())
+          d['CFBundleExecutable'] = 'NativeAdrenoMetal'
+          d['CFBundleName'] = 'NativeAdrenoMetal'
+          d['CFBundleIdentifier'] = 'org.iceland.NativeAdrenoMetal'
+          d['MetalPluginName'] = 'NativeAdrenoMetal'
+          d['MetalPluginClassName'] = 'NMAdrenoMetalDevice'
+          d['NSPrincipalClass'] = 'NMAdrenoMetalDevice'
+          p.write_bytes(plistlib.dumps(d, fmt=plistlib.FMT_XML))
+          PY
+            codesign --force --sign - --pagesize 4096 --identifier org.iceland.NativeAdrenoMetal "$DST_BUNDLE"
+            codesign --verify --strict "$DST_BUNDLE"
+            codesign --display --verbose=4 "$DST_BUNDLE" 2>&1 | grep -E '^(Identifier|Page size|CDHash)='
+            ADDON_ARGS+=(
+              "GPUBundles/NativeAdrenoMetal.bundle" "$DST_BUNDLE"
+            )
+          fi
+
+          # 3. Combine boot-shims + ShengAudio.driver + NativeAdrenoMetal.bundle into opd2513-addon.bin
+          COMBINED_ADDON="$RUNNER_TEMP/opd2513-addon.bin"
+          python3 scripts/addon-add-dir.py "$BOOT_SHIMS" "$COMBINED_ADDON" "${ADDON_ARGS[@]}"
+          ls -lh "$COMBINED_ADDON"
+
+          # Homebrew LLVM provides aarch64-none-elf clang, llvm-objcopy, llvm-nm, llvm-size, llvm-readelf for
+          # patch-xnu-entry-probe.py and BootShim.S; xcrun still resolves Apple Xcode 26.6 clang for absent-service.
+          export PATH="$(brew --prefix llvm)/bin:$PATH"
+
+          EXTRA_KARGS=()
+          for tok in ${{ inputs.extra_kernel_args }}; do
+            EXTRA_KARGS+=(--kernel-arg "$tok")
+          done
+
+          ./unixnu build payload \
+            --kernel "$KERNEL_MACHO" \
+            --data-ramdisk "$DATA_DBR" \
+            --gpu-addon "$COMBINED_ADDON" \
+            --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID" \
+            "${EXTRA_KARGS[@]}"
+
+          ./unixnu bootimg \
+            --uefi "$RUNNER_TEMP/ws/checkouts/uefi-iceland" \
+            --fd "$GITHUB_WORKSPACE/prebuilt-smoketest/SILICIUM_UEFI.fd" \
+            --dtb "$GITHUB_WORKSPACE/prebuilt-smoketest/iceland-test.dtb"
+
+          WORK_OUT="out/iceland/macos-27.3-26C5035r/iceland_macos"
+
+          # 4. ColorOS 17 / Android 17 GKI v4 repack: embed UNXNFAT1 payload after SILICIUM_UEFI.fd in BootShim
+          MU_DIR="$(ls -d out/feeds/mu_basecore-* | head -n 1)"
+          BASETOOLS_C="$MU_DIR/BaseTools/Source/C"
+          if [ -d "$BASETOOLS_C" ] && [ ! -x "$BASETOOLS_C/bin/TianoCompress" ]; then
+            echo "== Building TianoCompress from $BASETOOLS_C =="
+            mkdir -p "$BASETOOLS_C/bin"
+            xcrun clang -O2 -w -fshort-wchar -fno-strict-aliasing -fwrapv \
+              -I"$BASETOOLS_C" -I"$BASETOOLS_C/Include" -I"$BASETOOLS_C/Include/Common" \
+              -I"$BASETOOLS_C/Include/IndustryStandard" -I"$BASETOOLS_C/Common" \
+              -I"$MU_DIR/MdePkg/Include/AArch64" -I"$MU_DIR/MdePkg/Include" \
+              "$BASETOOLS_C/TianoCompress/TianoCompress.c" \
+              "$BASETOOLS_C/Common/CommonLib.c" \
+              "$BASETOOLS_C/Common/Decompress.c" \
+              "$BASETOOLS_C/Common/EfiCompress.c" \
+              "$BASETOOLS_C/Common/EfiUtilityMsgs.c" \
+              "$BASETOOLS_C/Common/MemoryFile.c" \
+              "$BASETOOLS_C/Common/MyAlloc.c" \
+              "$BASETOOLS_C/Common/OsPath.c" \
+              "$BASETOOLS_C/Common/ParseInf.c" \
+              "$BASETOOLS_C/Common/SimpleFileParsing.c" \
+              "$BASETOOLS_C/Common/StringFuncs.c" \
+              -o "$BASETOOLS_C/bin/TianoCompress"
+          fi
+          "$BASETOOLS_C/bin/TianoCompress" --version || true
+
+          python3 - \
+            "$WORK_OUT/payload/payload.img" \
+            "$RUNNER_TEMP/ws/checkouts/uefi-iceland" \
+            "$GITHUB_WORKSPACE/prebuilt-smoketest/SILICIUM_UEFI.fd" \
+            "$GITHUB_WORKSPACE/prebuilt-smoketest/iceland-test.dtb" \
+            "$RUNNER_TEMP/artifacts/boot.img" \
+            "$RUNNER_TEMP/artifacts/boot.json" \
+            "$BASETOOLS_C/bin/TianoCompress" <<'PY'
+          import gzip, hashlib, json, os, struct, subprocess, sys, tempfile
+          from pathlib import Path
+
+          payload_img, uefi_dir, fd_path, dtb_path, out_img, out_json, tiano_bin = map(Path, sys.argv[1:8])
+          sys.path.insert(0, str(Path.cwd() / 'scripts'))
+          os.environ['PATH'] = str(tiano_bin.parent) + os.pathsep + os.environ['PATH']
+          from unixnu import ramdisk as ramdisk_codec
+
+          with tempfile.TemporaryDirectory(prefix='gki4-repack-') as td:
+              work = Path(td)
+              packed = work / 'payload.unxnfat1'
+              ramdisk_codec.encode(payload_img, packed, uefi_dir, Path.cwd())
+              raw = packed.read_bytes()
+              pad_len = (-len(raw)) % 4096
+              embed = raw + bytes(pad_len)
+              embed_size = len(embed)
+              print(f'UNXNFAT1 payload: raw={len(raw)} B, padded EMBED_SIZE={embed_size} B (0x{embed_size:x})')
+
+              fd_bytes = fd_path.read_bytes()
+              assert len(fd_bytes) == 0x300000
+              dtb_bytes = dtb_path.read_bytes()
+              assert dtb_bytes[:4] == b'\xd0\x0d\xfe\xed'
+
+              shim_s = uefi_dir / 'BootShim/BootShim.S'
+              shim_o = work / 'shim.o'
+              shim_bin = work / 'shim.bin'
+              subprocess.run([
+                  'clang', '--target=aarch64-none-elf', '-c',
+                  '-DFD_BASE=0xC6900000', '-DFD_SIZE=0x300000',
+                  f'-DEMBED_SIZE={embed_size}', '-DREQUIRES_KERNEL_HEADER=1',
+                  str(shim_s), '-o', str(shim_o),
+              ], check=True)
+              subprocess.run(['llvm-objcopy', '-O', 'binary', str(shim_o), str(shim_bin)], check=True)
+              shim = shim_bin.read_bytes()
+              syms = subprocess.check_output(['llvm-nm', '-n', str(shim_o)], text=True)
+              payload_off = next(int(l.split()[0], 16) for l in syms.splitlines() if l.endswith(' _Payload'))
+              assert payload_off == len(shim), f'_Payload offset {payload_off} != len(shim) {len(shim)}'
+              assert shim[56:60] == b'ARM\x64'
+              hdr_base, hdr_size = struct.unpack_from('<QQ', shim, 8)
+              assert (hdr_base, hdr_size) == (0xC6900000, len(shim) + len(fd_bytes) + embed_size)
+
+              combined = shim + fd_bytes + embed
+              kernel_blob = gzip.compress(combined, mtime=0) + dtb_bytes
+              kernel_path = work / 'Image.gz-dtb'
+              kernel_path.write_bytes(kernel_blob)
+              empty_rd = work / 'empty.ramdisk'
+              empty_rd.write_bytes(b'')
+
+              mkbootimg = uefi_dir / 'Resources/Scripts/mkbootimg.py'
+              subprocess.run([
+                  'python3', str(mkbootimg),
+                  '--kernel', str(kernel_path),
+                  '--ramdisk', str(empty_rd),
+                  '--header_version', '4',
+                  '--pagesize', '4096',
+                  '-o', str(out_img),
+              ], check=True)
+
+              meta = {
+                  'format': 'android-gki-v4-embedded-unxnfat1',
+                  'image_bytes': out_img.stat().st_size,
+                  'image_sha256': hashlib.sha256(out_img.read_bytes()).hexdigest(),
+                  'fd_sha256': hashlib.sha256(fd_bytes).hexdigest(),
+                  'dtb_sha256': hashlib.sha256(dtb_bytes).hexdigest(),
+                  'shim_bytes': len(shim),
+                  'embed_raw_bytes': len(raw),
+                  'embed_padded_bytes': embed_size,
+                  'payload_decoded_bytes': payload_img.stat().st_size,
+                  'kernel_blob_bytes': len(kernel_blob),
+              }
+              out_json.write_text(json.dumps(meta, indent=2) + '\n')
+              print(json.dumps(meta, indent=2))
+          PY
+
+          cp -a "$WORK_OUT/payload/payload.json" "$RUNNER_TEMP/artifacts/payload.json"
+          ls -lh "$RUNNER_TEMP/artifacts/"
+          (cd "$RUNNER_TEMP/artifacts" && shasum -a 256 boot.img > SHA256SUMS.txt)
+          cat "$RUNNER_TEMP/artifacts/SHA256SUMS.txt"
+
+      - name: Build 200 GiB userdata-root.img and upload to Google Drive via rclone
+        if: inputs.mode == 'userdata-gdrive'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RCLONE_GDRIVE_CONF: ${{ secrets.RCLONE_GDRIVE_CONF }}
+          GDRIVE_FOLDER: ${{ inputs.gdrive_folder }}
+        run: |
+          mkdir -p "$HOME/.config/rclone" "$RUNNER_TEMP/gdrive-stage"
+          printf '%s\n' "$RCLONE_GDRIVE_CONF" > "$HOME/.config/rclone/rclone.conf"
+          chmod 600 "$HOME/.config/rclone/rclone.conf"
+          rclone listremotes | grep -q '^gdrive:' || {
+            echo "::error::RCLONE_GDRIVE_CONF must define a remote named [gdrive]"
+            exit 1
+          }
+          rclone mkdir "gdrive:${GDRIVE_FOLDER}"
+
+          cd "$RUNNER_TEMP/ws/checkouts/UniXNU"
+          ./unixnu build userdata --dry-run
+          ./unixnu build userdata
+
+          WORK_OUT="out/iceland/macos-27.3-26C5035r/iceland_macos"
+          USERDATA_IMG="$WORK_OUT/userdata/userdata-root.img"
+          ls -lh "$WORK_OUT/userdata/"
+          shasum -a 256 "$USERDATA_IMG" > "$WORK_OUT/userdata/userdata-SHA256SUMS.txt"
+          cat "$WORK_OUT/userdata/userdata-SHA256SUMS.txt"
+
+          echo "== Uploading userdata-root.img to gdrive:${GDRIVE_FOLDER}/ =="
+          rclone copy "$WORK_OUT/userdata/" "gdrive:${GDRIVE_FOLDER}/" \
+            --drive-chunk-size 128M \
+            --transfers 2 \
+            --stats 30s \
+            --stats-one-line
+
+          if [ -n "${{ inputs.bootimg_run_id }}" ]; then
+            echo "== Also copying boot.img from run ${{ inputs.bootimg_run_id }} to gdrive:${GDRIVE_FOLDER}/ =="
+            mkdir -p "$RUNNER_TEMP/dl-bootimg"
+            gh run download "${{ inputs.bootimg_run_id }}" -R "${{ github.repository }}" --dir "$RUNNER_TEMP/dl-bootimg"
+            rclone copy "$RUNNER_TEMP/dl-bootimg/" "gdrive:${GDRIVE_FOLDER}/" --drive-chunk-size 64M --stats 15s --stats-one-line
+          fi
+          rclone ls "gdrive:${GDRIVE_FOLDER}/"
+
+      - name: Also upload boot.img to Google Drive if RCLONE_GDRIVE_CONF is set
+        if: inputs.mode == 'bootimg' && inputs.extra_kernel_args == ''
+        env:
+          RCLONE_GDRIVE_CONF: ${{ secrets.RCLONE_GDRIVE_CONF }}
+          GDRIVE_FOLDER: ${{ inputs.gdrive_folder }}
+        run: |
+          if [ -z "$RCLONE_GDRIVE_CONF" ]; then
+            echo "RCLONE_GDRIVE_CONF not set; skipping Google Drive upload for boot.img (still uploaded as GitHub Artifact)."
+            exit 0
+          fi
+          mkdir -p "$HOME/.config/rclone"
+          printf '%s\n' "$RCLONE_GDRIVE_CONF" > "$HOME/.config/rclone/rclone.conf"
+          chmod 600 "$HOME/.config/rclone/rclone.conf"
+          rclone mkdir "gdrive:${GDRIVE_FOLDER}"
+          rclone copy "$RUNNER_TEMP/artifacts/" "gdrive:${GDRIVE_FOLDER}/" --drive-chunk-size 64M --stats 15s --stats-one-line
+          rclone ls "gdrive:${GDRIVE_FOLDER}/"
+
+      - name: Build 200 GiB userdata-root.img and publish zstd parts to Private GitHub Release
+        if: inputs.mode == 'userdata-release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/ws/checkouts/UniXNU"
+          ./unixnu build userdata --dry-run
+          ./unixnu build userdata
+          rm -rf out/ipsw
+          df -h "$RUNNER_TEMP"
+
+          WORK_OUT="out/iceland/macos-27.3-26C5035r/iceland_macos"
+          USERDATA_IMG="$WORK_OUT/userdata/userdata-root.img"
+          PARTS_DIR="$RUNNER_TEMP/release-parts"
+          mkdir -p "$PARTS_DIR"
+
+          ls -lh "$WORK_OUT/userdata/"
+          shasum -a 256 "$USERDATA_IMG" | awk '{print $1 "  userdata-root.img"}' > "$PARTS_DIR/userdata-SHA256SUMS.txt"
+          cp -a "$WORK_OUT/userdata/userdata-root.json" "$PARTS_DIR/userdata-root.json"
+          cat "$PARTS_DIR/userdata-SHA256SUMS.txt"
+
+          echo "== Compressing userdata-root.img with zstd and splitting into 1900 MiB chunks =="
+          zstd -T0 -3 -c "$USERDATA_IMG" | split -b 1900m -a 3 - "$PARTS_DIR/userdata-root.img.zst.part-"
+          rm -f "$USERDATA_IMG"
+          ls -lh "$PARTS_DIR/"
+
+          TAG="opd2513-userdata-v1"
+          gh release delete "$TAG" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" -R "${{ github.repository }}" \
+            --title "OPD2513 macOS 27.3 userdata-root.img (200 GiB sda16)" \
+            --notes "Compressed zstd chunks of verified userdata-root.img for OnePlus Pad 3 Pro (OPD2513) 200 GiB dual-boot partition (LBA 72015616..124444415)." \
+            "$PARTS_DIR"/*
+
+      - name: Upload private build artifacts
+        if: always() && inputs.mode != 'userdata-gdrive' && inputs.mode != 'userdata-release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2513-macos27-${{ inputs.mode }}-${{ github.run_number }}
+          path: ${{ runner.temp }}/artifacts/
+          retention-days: 30
+          if-no-files-found: warn

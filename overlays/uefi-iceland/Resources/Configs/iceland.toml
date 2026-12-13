@@ -1,0 +1,25 @@
+#
+# Boot Shim Configs for OnePlus Pad 3 Pro (OPD2513 / iceland / SM8850P)
+#
+[boot_shim]
+requires_kernel_header = true
+
+#
+# UEFI FD Configs
+#
+[uefi_fd]
+base = 0xC6900000
+size = 0x300000
+
+#
+# Android Boot Image Kernel Configs
+#
+[boot_image_kernel]
+kernel_compression = "gzip"
+append_dtb         = true
+
+#
+# Android Boot Image Configs (OPD2513 uses Android bootimg v4, 4096 B pages)
+#
+[boot_image]
+header_version = 4
