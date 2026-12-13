@@ -147,12 +147,10 @@ kernel_args = [
   "armcpu-self-ipi=1",
   "iceland-gpu=11",
   "gpu-metal=1",
-  "iceland-gpu-dcvs=1",
   "gpu-addon=1",
   "gpu-bundle-system=1",
   "backlight=1",
   "backlight-control=1",
-  "cpufreq=4",
   "battery=1",
   "buttons=1",
   "offline-hid-input=1",
@@ -173,6 +171,7 @@ kernel_args = [
   "use_contiguous_hint=0",
   "interrupt-masked-debug-mode=0",
   "sched_preemption_disable_debug_mode=0",
+  "-v",
 ]
 
 [payload.adt]
