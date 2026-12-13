@@ -322,7 +322,19 @@ def main():
     for src in cpp_sources:
         dst = objs_dir / (src.stem + '.o')
         extra = ('-include', str(a840_dir / 'NativeAdrenoGpuContext.h')) if src.name == 'NativeAdrenoPublish.cpp' else ()
-        compile_cpp(src, dst, extra)
+        compile_src = src
+        if src.name == 'IcelandGpuPower.cpp':
+            # Stock upstream sets MetalPluginClassName="NativeAdrenoMetalDevice", while the open-source
+            # Adreno 840 NativeMetal bundle exports NMAdrenoMetalDevice. Match only the class string;
+            # keep 100% of zhangxucheng018's GPU bring-up/power/DCVS logic completely untouched.
+            staged = objs_dir / 'IcelandGpuPower.staged.cpp'
+            txt = src.read_text()
+            old_line = 'accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");'
+            new_line = 'accelerator->setProperty("MetalPluginClassName", "NMAdrenoMetalDevice");'
+            require(old_line in txt, 'Expected MetalPluginClassName property in upstream IcelandGpuPower.cpp')
+            staged.write_text(txt.replace(old_line, new_line, 1))
+            compile_src = staged
+        compile_cpp(compile_src, dst, extra)
         objects.append(dst)
 
     # 4. Build staged AGXAccelerator against macOS 27.3 (26C5035r) IOGraphicsFamily IOAccelerator ABI
