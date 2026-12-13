@@ -115,6 +115,7 @@ text_fixups = [
   "dyld_shared_cache_arm64e.03,5b6ce84,8a782036,2a062036",
 ]
 kernel_args = [
+  "window-auto=0",
   "opd2513-ufs-test=0",
   "opd2513-panic-reboot=0",
   "timebase-hz=19200000",
