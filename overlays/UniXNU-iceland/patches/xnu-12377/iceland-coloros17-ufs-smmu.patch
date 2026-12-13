@@ -1,0 +1,280 @@
+Silent ColorOS 17.0.1.200 hardware survival fix for opd2513_ufs (pexpert/arm/pe_kprintf.c):
+- Gunyah EL2-safe apps-smmu@15000000 SID 0x60 Stage-1-off bypass (prevents 900E when ColorOS 17 ABL leaves USFCFG=1 with no SMR entry).
+- cntvct_el0 in opd_udelay(), ColorOS 17 MCQ disable before legacy UTRL, panic-lock guard.
+- Zero framebuffer drawing, zero custom RAM/audio/cpufreq/GPU changes.
+
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -225,6 +225,10 @@
+ #define OPD_DMA_UCD_OFF       0x01000UL
+ #define OPD_DMA_DATA_OFF      0x02000UL  /* 120 KiB available (30 sectors) */
+ 
++#define OPD_SMMU_PHYS         0x15000000UL
++#define OPD_SMMU_SIZE         0x00100000UL
++#define OPD_UFS_SMMU_SID      0x0060U
++
+ #define OPD_REG_CAP           0x00
+ #define OPD_REG_VER           0x08
+ #define OPD_REG_IS            0x20
+@@ -247,6 +251,7 @@
+ #define OPD_IS_UHES           (1U << 6)
+ #define OPD_IS_UCCS           (1U << 10)
+ #define OPD_UIC_HIBER_EXIT    0x18U
++#define OPD_UIC_DME_LINKSTARTUP 0x16U
+ #define OPD_WLUN_UFS_DEVICE   0xD0U
+ 
+ #define OPD_SECTOR_SIZE       4096U
+@@ -281,10 +286,12 @@
+ static uint32_t opd_cp_len = 0;
+ static char opd_ufs_info[128];
+ static vm_offset_t opd_ufshc = 0;
++static vm_offset_t opd_smmu = 0;
+ static vm_offset_t opd_dma_va = 0;
+ static vm_offset_t opd_guard_va = 0;
+ static uint64_t opd_guard_hb = 0;
+ static bool opd_utrl_configured = false;
++static bool opd_smmu_done = false;
+ static bool opd_gpt_verified = false;
+ static bool opd_unixnu_verified = false;
+ static uint64_t opd_unixnu_data_min_lba = 0; /* absolute LBA floor; 0 = writes disabled */
+@@ -420,9 +427,9 @@
+ 		frq = 19200000ULL;
+ 	}
+ 	ticks = (frq * us) / 1000000ULL;
+-	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(start));
++	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(start));
+ 	do {
+-		__asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
++		__asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+ 	} while ((now - start) < ticks);
+ }
+ 
+@@ -463,6 +470,9 @@
+ static bool
+ opd_ufs_ensure_mapped(void)
+ {
++	if (opd_smmu == 0) {
++		opd_smmu = ml_io_map(OPD_SMMU_PHYS, OPD_SMMU_SIZE);
++	}
+ 	if (opd_ufshc == 0) {
+ 		opd_ufshc = ml_io_map(OPD_UFSHC_PHYS, OPD_UFSHC_SIZE);
+ 	}
+@@ -647,6 +657,153 @@
+ 	return 0;
+ }
+ 
++static inline uint32_t
++opd_smmu_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(opd_smmu + off);
++}
++
++static inline void
++opd_smmu_wr(uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(opd_smmu + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/* Gunyah EL2-safe apps-smmu@15000000 inspection & SID 0x60 bypass (never writes global sCR0). */
++static bool
++opd_ufs_ensure_smmu_locked(void)
++{
++	if (opd_smmu_done) {
++		return true;
++	}
++	if (opd_smmu == 0) {
++		return false;
++	}
++	uint32_t idr0 = opd_smmu_rd(0x20U);
++	uint32_t idr1 = opd_smmu_rd(0x24U);
++	if (idr0 == 0U || idr0 == 0xFFFFFFFFU || idr1 == 0U || idr1 == 0xFFFFFFFFU) {
++		return false;
++	}
++	uint32_t nsmr = idr0 & 0xFFU;
++	if (nsmr > 128U) {
++		nsmr = 128U;
++	}
++	uint32_t ncb = idr1 & 0xFFU;
++	uint32_t page_sz = (idr1 & (1U << 31)) ? 0x10000U : 0x1000U;
++	uint32_t pages = 1U << (((idr1 >> 28) & 7U) + 1U);
++	if (nsmr == 0U || ncb < 2U || ncb > 128U || (uint64_t)(pages + ncb) * page_sz > OPD_SMMU_SIZE) {
++		return false;
++	}
++
++	uint32_t free_slot = 0xFFFFFFFFU;
++	uint32_t ufs_slot = 0xFFFFFFFFU;
++	uint32_t ufs_s2cr = 0U;
++	uint32_t ufs_matches = 0U;
++	for (uint32_t i = 0U; i < nsmr; i++) {
++		uint32_t smr = opd_smmu_rd(0x800U + 4U * i);
++		if (!(smr & 0x80000000U)) {
++			if (free_slot == 0xFFFFFFFFU) {
++				free_slot = i;
++			}
++			continue;
++		}
++		uint32_t emask = (smr >> 16) & 0x7FFFU;
++		if ((((smr ^ OPD_UFS_SMMU_SID) & 0x7FFFU) & ~emask) == 0U) {
++			ufs_matches++;
++			if (ufs_slot == 0xFFFFFFFFU) {
++				ufs_slot = i;
++				ufs_s2cr = opd_smmu_rd(0xC00U + 4U * i);
++			}
++		}
++	}
++
++	uint32_t s2cr_type = (ufs_s2cr >> 16) & 3U;
++	uint32_t ufs_cb = ufs_s2cr & 0xFFU;
++	uint32_t cb_sctlr = 0U, cb_cbar = 0U;
++	if (ufs_slot != 0xFFFFFFFFU && s2cr_type == 0U && ufs_cb < ncb) {
++		uint32_t cbo = (pages + ufs_cb) * page_sz;
++		cb_sctlr = opd_smmu_rd(cbo + 0x00U);
++		cb_cbar  = opd_smmu_rd(page_sz + 4U * ufs_cb);
++	}
++
++	if (ufs_matches == 1U &&
++	    (s2cr_type == 1U ||
++	     (s2cr_type == 0U && ufs_cb < ncb && (cb_sctlr & 1U) == 0U && ((cb_cbar >> 16) & 3U) == 1U))) {
++		opd_smmu_done = true;
++		return true;
++	}
++	if (ufs_matches > 1U) {
++		return false;
++	}
++
++	uint32_t byp_bank = 0xFFFFFFFFU;
++	for (uint32_t a = 0U; a < 8U && a + 1U < ncb; a++) {
++		uint32_t cand = ncb - 1U - a;
++		uint32_t cbo = (pages + cand) * page_sz;
++		uint32_t cs = opd_smmu_rd(cbo);
++		uint32_t cbar = opd_smmu_rd(page_sz + 4U * cand);
++		uint32_t cba2r = opd_smmu_rd(page_sz + 0x800U + 4U * cand);
++		if ((cs & 1U) != 0U) {
++			continue;
++		}
++		bool ready = (cs == 0U && cbar == 0x10000U && cba2r == 1U);
++		if (!ready) {
++			bool in_use = false;
++			for (uint32_t j = 0U; j < nsmr; j++) {
++				if (j == ufs_slot) {
++					continue;
++				}
++				uint32_t smr = opd_smmu_rd(0x800U + 4U * j);
++				if (!(smr & 0x80000000U)) {
++					continue;
++				}
++				uint32_t s2 = opd_smmu_rd(0xC00U + 4U * j);
++				if (((s2 >> 16) & 3U) == 0U && (s2 & 0xFFU) == cand) {
++					in_use = true;
++					break;
++				}
++			}
++			if (in_use) {
++				continue;
++			}
++			opd_smmu_wr(cbo, 0U);
++			opd_smmu_wr(page_sz + 0x800U + 4U * cand, 1U);
++			opd_smmu_wr(page_sz + 4U * cand, 0x10000U);
++		}
++		if (opd_smmu_rd(cbo) == 0U &&
++		    opd_smmu_rd(page_sz + 0x800U + 4U * cand) == 1U &&
++		    opd_smmu_rd(page_sz + 4U * cand) == 0x10000U) {
++			byp_bank = cand;
++			break;
++		}
++	}
++
++	if (ufs_matches == 0U) {
++		if (byp_bank != 0xFFFFFFFFU && free_slot != 0xFFFFFFFFU) {
++			uint32_t smr_val = 0x80000000U | OPD_UFS_SMMU_SID;
++			opd_smmu_wr(0xC00U + 4U * free_slot, byp_bank);
++			if (opd_smmu_rd(0xC00U + 4U * free_slot) == byp_bank) {
++				opd_smmu_wr(0x800U + 4U * free_slot, smr_val);
++				if (opd_smmu_rd(0x800U + 4U * free_slot) == smr_val) {
++					opd_smmu_done = true;
++					return true;
++				}
++			}
++		}
++		return false;
++	}
++
++	if (byp_bank != 0xFFFFFFFFU) {
++		opd_smmu_wr(0xC00U + 4U * ufs_slot, byp_bank);
++		if (opd_smmu_rd(0xC00U + 4U * ufs_slot) == byp_bank) {
++			opd_smmu_done = true;
++			return true;
++		}
++	}
++	return false;
++}
++
+ static bool
+ opd_ufs_ensure_ready_locked(void)
+ {
+@@ -657,19 +814,54 @@
+ 	uint32_t hcs = opd_rd(OPD_REG_HCS);
+ 	uint32_t hce = opd_rd(OPD_REG_HCE);
+ 	uint32_t mcq = (ver >= 0x400U) ? opd_rd(OPD_REG_MEM_CFG) : 0U;
++	if (!(hce & 1U)) {
++		opd_wr(OPD_REG_HCE, 1U);
++		for (unsigned t = 0; t < 1000U; t++) {
++			hce = opd_rd(OPD_REG_HCE);
++			if (hce & 1U) {
++				break;
++			}
++			opd_udelay(50);
++		}
++		hcs = opd_rd(OPD_REG_HCS);
++		mcq = (ver >= 0x400U) ? opd_rd(OPD_REG_MEM_CFG) : 0U;
++	}
++	if ((hce & 1U) && !(hcs & OPD_HCS_DP) && (hcs & OPD_HCS_UCRDY)) {
++		opd_wr(OPD_REG_IS, OPD_IS_UCCS);
++		opd_wr(OPD_REG_UCMDARG1, 0U);
++		opd_wr(OPD_REG_UCMDARG2, 0U);
++		opd_wr(OPD_REG_UCMDARG3, 0U);
++		opd_wr(OPD_REG_UICCMD, OPD_UIC_DME_LINKSTARTUP);
++		for (unsigned t = 0; t < 1000U; t++) {
++			if (opd_rd(OPD_REG_IS) & OPD_IS_UCCS) {
++				opd_wr(OPD_REG_IS, OPD_IS_UCCS);
++				break;
++			}
++			opd_udelay(100);
++		}
++		hcs = opd_rd(OPD_REG_HCS);
++	}
++	if (ver >= 0x400U && (mcq & 1U)) {
++		opd_wr(OPD_REG_MEM_CFG, mcq & ~1U);
++		opd_udelay(1000);
++		mcq = opd_rd(OPD_REG_MEM_CFG);
++	}
+ 	if (!(hce & 1U) || !(hcs & OPD_HCS_DP) || (mcq & 1U)) {
+ 		return false;
+ 	}
+ 
+ 	uint64_t utrl_pa = OPD_DMA_PHYS_BASE + OPD_DMA_UTRL_OFF;
+ 	uint64_t cur_ba = ((uint64_t)opd_rd(OPD_REG_UTRLBAU) << 32) | opd_rd(OPD_REG_UTRLBA);
+-	if (!opd_utrl_configured || cur_ba != utrl_pa || !(opd_rd(OPD_REG_UTRLRSR) & 1U)) {
++	if (!opd_utrl_configured || !opd_smmu_done || cur_ba != utrl_pa || !(opd_rd(OPD_REG_UTRLRSR) & 1U)) {
+ 		if (opd_rd(OPD_REG_UTRLRSR) & 1U) {
+ 			opd_wr(OPD_REG_UTRLRSR, 0);
+ 			for (unsigned t = 0; t < 1000 && (opd_rd(OPD_REG_UTRLRSR) & 1U); t++) {
+ 				opd_udelay(10);
+ 			}
+ 		}
++		if (!opd_ufs_ensure_smmu_locked()) {
++			return false;
++		}
+ 		opd_wr(OPD_REG_UTRLBA, (uint32_t)(utrl_pa & 0xFFFFFFFFULL));
+ 		opd_wr(OPD_REG_UTRLBAU, (uint32_t)(utrl_pa >> 32));
+ 		opd_wr(OPD_REG_UTRLRSR, 1U);
+@@ -1157,7 +1349,7 @@
+ 		opd_log_str(panic_str);
+ 		opd_log_str("\n");
+ 	}
+-	if (opd_vm_ready) {
++	if (opd_vm_ready && __atomic_load_n(&opd_ufs_hw_lock, __ATOMIC_ACQUIRE) == 0U) {
+ 		(void)opd_ufs_flush(4, 1U, "xnu-panic-v3", panic_buf, panic_len, true);
+ 	}
+ 	(void)PE_parse_boot_argn("opd2513-panic-reboot", &panic_reboot, sizeof(panic_reboot));
